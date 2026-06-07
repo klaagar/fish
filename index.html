@@ -1,0 +1,1012 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Fish AND Friend</title>
+    
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Font Awesome -->
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css">
+    <!-- Google Fonts -->
+    <link href="https://fonts.googleapis.com/css2?family=Henny+Penny&family=Mali:wght@400;500;600;700&display=swap" rel="stylesheet">
+    
+    <!-- Firebase SDKs -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInWithCustomToken, signInAnonymously, onAuthStateChanged, createUserWithEmailAndPassword, signInWithEmailAndPassword, signOut } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { getFirestore, collection, addDoc, onSnapshot, doc, deleteDoc, updateDoc } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-fish-app';
+        
+        const app = initializeApp(firebaseConfig);
+        const auth = getAuth(app);
+        const db = getFirestore(app);
+
+        window.currentUser = null;
+        window.currentRoomId = null;
+        let roomsUnsubscribe = null;
+        let creaturesUnsubscribe = null;
+
+        // Init Auth
+        const initAuth = async () => {
+            if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                try { await signInWithCustomToken(auth, __initial_auth_token); } catch(e) { console.error(e); }
+            } else {
+                try { await signInAnonymously(auth); } catch(e) { console.error(e); }
+            }
+        };
+        initAuth();
+
+        onAuthStateChanged(auth, (user) => {
+            window.currentUser = user;
+            if (user && !user.isAnonymous) {
+                switchScreen('screen-lobby');
+                startFetchingRooms();
+            } else {
+                switchScreen('screen-login');
+                stopFetchingRooms();
+            }
+        });
+
+        // Authentication Methods
+        window.handleEmailLogin = async (e) => {
+            e.preventDefault();
+            const email = document.getElementById('login-email').value;
+            const pass = document.getElementById('login-pass').value;
+            try {
+                await signInWithEmailAndPassword(auth, email, pass);
+            } catch (err) {
+                showModal("Login Failed", err.message);
+            }
+        };
+
+        window.handleEmailRegister = async () => {
+            const email = document.getElementById('login-email').value;
+            const pass = document.getElementById('login-pass').value;
+            if(!email || !pass) return showModal("Error", "Please enter email and password");
+            try {
+                await createUserWithEmailAndPassword(auth, email, pass);
+                showModal("Success", "Registered successfully!");
+            } catch (err) {
+                showModal("Registration Failed", err.message);
+            }
+        };
+
+        window.handleLogout = async () => {
+            await signOut(auth);
+            leaveRoom();
+            window.location.reload();
+        };
+
+        window.playAsGuest = () => {
+            if(window.currentUser) {
+                switchScreen('screen-lobby');
+                startFetchingRooms();
+            }
+        };
+
+        window.showSocialAlert = (provider) => {
+            showModal("Social Login", `ระบบเชื่อมต่อ ${provider} ต้องมีการตั้งค่าโดเมนใน Console เพิ่มเติม (สามารถใช้โหมด Guest หรือ Email ได้ทันที)`);
+        };
+
+        // Room Methods
+        window.roomsList = [];
+        const startFetchingRooms = () => {
+            if(!window.currentUser) return;
+            const roomsRef = collection(db, 'artifacts', appId, 'public', 'data', 'rooms');
+            roomsUnsubscribe = onSnapshot(roomsRef, (snapshot) => {
+                window.roomsList = [];
+                snapshot.forEach(doc => { window.roomsList.push({ id: doc.id, ...doc.data() }); });
+                renderRooms();
+            }, (error) => console.error("Error fetching rooms", error));
+        };
+
+        const stopFetchingRooms = () => { if(roomsUnsubscribe) roomsUnsubscribe(); };
+
+        window.submitCreateRoom = async () => {
+            if(!window.currentUser) return;
+            const name = document.getElementById('new-room-name').value.trim();
+            const pass = document.getElementById('new-room-pass').value;
+            if(!name) return showModal("Error", "Please enter room name");
+
+            try {
+                const roomsRef = collection(db, 'artifacts', appId, 'public', 'data', 'rooms');
+                await addDoc(roomsRef, { name, password: pass, creatorId: window.currentUser.uid, createdAt: Date.now() });
+                closeCreateRoomModal();
+                showModal("Success", "Room Created!");
+            } catch (e) {
+                showModal("Error", e.message);
+            }
+        };
+
+        const renderRooms = () => {
+            const container = document.getElementById('rooms-container');
+            container.innerHTML = '';
+            if(window.roomsList.length === 0) {
+                container.innerHTML = '<div class="text-white/50 text-center mt-4">No rooms available. Create one!</div>';
+                return;
+            }
+            window.roomsList.forEach(room => {
+                const isLocked = room.password && room.password !== "";
+                const el = document.createElement('div');
+                el.className = "bg-white/10 rounded-2xl p-4 flex justify-between items-center border border-white/5 cursor-pointer hover:bg-white/20 transition mb-3";
+                el.onclick = () => attemptJoinRoom(room);
+                el.innerHTML = `
+                    <div>
+                        <h3 class="text-lg text-white/90 font-medium">${room.name}</h3>
+                        <div class="text-white/60 text-sm flex items-center gap-2 mt-1">
+                            <i class="fa-solid fa-water"></i> Aquarium
+                        </div>
+                    </div>
+                    <div class="border-l border-white/10 pl-6 h-full flex items-center gap-4">
+                        ${isLocked ? '<i class="fa-solid fa-lock text-white/50"></i>' : ''}
+                        <button class="flex flex-col items-center text-white/80 hover:text-white transition group">
+                            <i class="fa-solid fa-right-to-bracket text-2xl group-hover:scale-110 transition"></i>
+                        </button>
+                    </div>
+                `;
+                container.appendChild(el);
+            });
+        };
+
+        window.attemptJoinRoom = (room) => {
+            const isLocked = room.password && room.password !== "";
+            if (isLocked) {
+                showModal("Room Locked", `Enter password for ${room.name}`, 'prompt', (val) => {
+                    if (val === room.password) joinRoomLogic(room);
+                    else showModal("Error", "Incorrect Password!");
+                });
+            } else {
+                joinRoomLogic(room);
+            }
+        };
+
+        const joinRoomLogic = (room) => {
+            window.currentRoomId = room.id;
+            window.currentRoomCreatedAt = room.createdAt;
+            document.getElementById('current-room-name').innerText = room.name;
+            switchScreen('screen-aquarium');
+            startAquarium(room.id);
+        };
+
+        window.leaveRoom = () => {
+            window.currentRoomId = null;
+            if(creaturesUnsubscribe) creaturesUnsubscribe();
+            document.getElementById('aquarium-world').innerHTML = '';
+            window.creatures.forEach(c => c.destroy());
+            window.creatures = []; 
+            switchScreen('screen-lobby');
+        };
+
+        // Creature Sync Methods
+        window.spawnCreatureToDB = async (stats, imageBase64, type, diet, name, isBoss = false) => {
+            if(!window.currentUser || !window.currentRoomId) return;
+            const creaturesRef = collection(db, 'artifacts', appId, 'public', 'data', 'creatures');
+            try {
+                await addDoc(creaturesRef, {
+                    roomId: window.currentRoomId,
+                    ownerId: window.currentUser.uid,
+                    image: imageBase64,
+                    type, diet, name, stats,
+                    isBoss,
+                    hp: stats.hp, // Track real-time HP for DB
+                    createdAt: Date.now()
+                });
+            } catch (e) { console.error("Spawn Error", e); }
+        };
+
+        const startAquarium = (roomId) => {
+            if(!window.currentUser) return;
+            const creaturesRef = collection(db, 'artifacts', appId, 'public', 'data', 'creatures');
+            
+            creaturesUnsubscribe = onSnapshot(creaturesRef, (snapshot) => {
+                const currentDBIds = [];
+                snapshot.forEach(doc => {
+                    const data = doc.data();
+                    if (data.roomId === roomId) {
+                        currentDBIds.push(doc.id);
+                        const existing = window.creatures.find(c => c.dbId === doc.id);
+                        if (!existing) {
+                            new Creature(data.image, data.type, data.diet, data.name, data.stats, doc.id, data.isBoss);
+                        } else {
+                            // Sync Boss HP if it gets damaged by other players
+                            if (data.isBoss && existing.hp !== data.hp) {
+                                existing.hp = data.hp;
+                                existing.updateHpUI();
+                                if(existing.hp <= 0) existing.die();
+                            }
+                        }
+                    }
+                });
+
+                // Remove deleted creatures
+                for (let i = window.creatures.length - 1; i >= 0; i--) {
+                    if (window.creatures[i].dbId && !currentDBIds.includes(window.creatures[i].dbId)) {
+                        window.creatures[i].destroy();
+                        window.creatures.splice(i, 1);
+                    }
+                }
+            }, (err) => console.error(err));
+        };
+
+        window.deleteCreatureFromDB = async (dbId) => {
+            if(!dbId) return;
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'creatures', dbId);
+            try { await deleteDoc(docRef); } catch(e) { console.error(e); }
+        };
+
+        window.updateCreatureHpDB = async (dbId, newHp) => {
+            if(!dbId) return;
+            const docRef = doc(db, 'artifacts', appId, 'public', 'data', 'creatures', dbId);
+            try { await updateDoc(docRef, { hp: newHp }); } catch(e) { console.error(e); }
+        };
+
+    </script>
+
+    <style>
+        :root {
+            --water-top: #1b6294;
+            --water-bottom: #09345e;
+            --sand-top: #d86815;
+            --sand-bottom: #a64200;
+            --font-main: 'Mali', cursive;
+            --font-title: 'Henny Penny', cursive;
+        }
+
+        body {
+            margin: 0; overflow: hidden; font-family: var(--font-main);
+            background: linear-gradient(180deg, #1b73aa 0%, #155b8e 40%, #0d3d66 80%, #06233d 100%);
+            height: 100vh; width: 100vw; touch-action: none; color: white;
+        }
+
+        /* --- Environments --- */
+        .sand-bottom {
+            position: absolute; bottom: -20px; width: 120%; left: -10%; height: 15vh;
+            background: linear-gradient(180deg, var(--sand-top) 0%, var(--sand-bottom) 100%);
+            border-top-left-radius: 50% 100%; border-top-right-radius: 50% 100%;
+            box-shadow: inset 0 20px 20px rgba(0,0,0,0.1), 0 -5px 15px rgba(255,100,0,0.3);
+            z-index: 2; filter: drop-shadow(0 -2px 4px rgba(0,0,0,0.2));
+        }
+
+        .bubbles-container { position: absolute; width: 100%; height: 100%; z-index: 1; pointer-events: none; }
+        .bubble {
+            position: absolute; bottom: 10vh; border-radius: 50%;
+            background: radial-gradient(circle at 30% 30%, rgba(255, 255, 255, 0.9), rgba(255, 255, 255, 0.2));
+            box-shadow: 0 0 5px rgba(255,255,255,0.4), inset 2px 2px 5px rgba(255,255,255,0.8);
+            animation: floatUp linear infinite;
+        }
+
+        @keyframes floatUp {
+            0% { transform: translateY(0) translateX(0) scale(1); opacity: 0; }
+            10% { opacity: 0.8; }
+            50% { transform: translateY(-50vh) translateX(20px) scale(1.2); }
+            90% { opacity: 0.8; }
+            100% { transform: translateY(-120vh) translateX(-20px) scale(1.5); opacity: 0; }
+        }
+
+        /* --- UI Components --- */
+        .title-text { font-family: var(--font-title); color: #FFD700; text-shadow: 2px 2px 4px rgba(0,0,0,0.5), 0 0 10px rgba(255,215,0,0.4); letter-spacing: 2px; }
+        .glass-panel {
+            background: rgba(255, 255, 255, 0.1); backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.15); border-radius: 1.5rem;
+            box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.2), inset 0 0 20px rgba(255, 255, 255, 0.05);
+        }
+        .glass-input {
+            background: rgba(255, 255, 255, 0.15); border: 1px solid rgba(255, 255, 255, 0.2);
+            color: white; border-radius: 2rem; padding: 0.75rem 1.5rem; width: 100%; outline: none; transition: all 0.3s;
+        }
+        .glass-input::placeholder { color: rgba(255,255,255,0.6); }
+        .glass-input:focus { background: rgba(255, 255, 255, 0.25); border-color: rgba(255,255,255,0.5); }
+        .btn-dark {
+            background-color: #23384e; color: white; border-radius: 2rem; padding: 0.75rem 2rem;
+            font-family: var(--font-title); font-size: 1.2rem; cursor: pointer; transition: transform 0.1s;
+        }
+        .btn-dark:hover { background-color: #2c4763; transform: scale(1.02); }
+
+        .screen { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; display: flex; flex-direction: column; transition: opacity 0.4s ease; }
+        .hidden-screen { opacity: 0; pointer-events: none; display: none !important; }
+
+        /* --- Drawing UI --- */
+        .draw-container { display: grid; grid-template-columns: 1fr 300px; gap: 1rem; height: 100%; padding: 1rem; }
+        @media (max-width: 768px) { .draw-container { grid-template-columns: 1fr; grid-template-rows: 1fr auto; } }
+        .canvas-area { position: relative; background: rgba(255, 255, 255, 0.05); border-radius: 1rem; border: 1px solid rgba(255, 255, 255, 0.1); display: flex; flex-direction: column; overflow: hidden; }
+        #draw-canvas { flex: 1; width: 100%; height: 100%; cursor: crosshair; touch-action: none; z-index: 2; }
+        
+        .color-palette { display: flex; gap: 0.5rem; justify-content: center; flex-wrap: wrap; }
+        .color-btn { width: 28px; height: 28px; border-radius: 50%; cursor: pointer; border: 2px solid transparent; transition: transform 0.1s; }
+        .color-btn.active { border-color: white; transform: scale(1.2); box-shadow: 0 0 10px rgba(255,255,255,0.5); }
+        .tool-btn { transition: transform 0.2s, color 0.2s; }
+
+        .option-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0.5rem; }
+        .option-btn { background: rgba(255, 255, 255, 0.1); border: 1px solid rgba(255, 255, 255, 0.2); border-radius: 1rem; padding: 0.5rem; color: rgba(255,255,255,0.7); display: flex; align-items: center; justify-content: center; gap: 0.5rem; cursor: pointer; }
+        .option-btn.active { background: rgba(255, 255, 255, 0.3); color: white; border-color: white; box-shadow: 0 0 10px rgba(255,255,255,0.2); }
+
+        /* --- Aquarium Engine --- */
+        #aquarium-world { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 5; overflow: hidden; pointer-events: none; }
+        .creature { position: absolute; left: 0; top: 0; transform-origin: center center; will-change: transform; display: flex; justify-content: center; align-items: center; }
+        .creature-body { width: 100%; height: 100%; object-fit: contain; filter: drop-shadow(0px 8px 6px rgba(0,0,0,0.5)); will-change: transform; transition: transform 0.1s ease; }
+        
+        .hurt-flash { filter: drop-shadow(0 0 20px red) brightness(2) sepia(1) hue-rotate(-50deg) saturate(5) !important; }
+        .dead-state { transition: transform 3s ease, opacity 3s ease !important; filter: grayscale(0.8) brightness(0.8); }
+        
+        /* Boss Glow */
+        .boss-glow { filter: drop-shadow(0 0 30px #FF0000) saturate(2) contrast(1.2) !important; }
+        .boss-wrapper { z-index: 50; cursor: pointer !important; } /* Clickable Boss */
+
+        ::-webkit-scrollbar { width: 6px; }
+        ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.2); border-radius: 10px; }
+    </style>
+</head>
+<body>
+
+    <!-- สภาพแวดล้อม -->
+    <div class="bubbles-container" id="bubbles"></div>
+    <div class="sand-bottom"></div>
+    <div id="aquarium-world"></div>
+
+    <!-- Global Custom Modal UI -->
+    <div id="ui-modal" class="hidden-screen screen bg-black/70 backdrop-blur-sm justify-center items-center z-[100]">
+        <div class="glass-panel w-[90%] max-w-sm p-6 flex flex-col gap-4 text-center">
+            <h2 id="ui-modal-title" class="text-2xl title-text text-white">Title</h2>
+            <p id="ui-modal-desc" class="text-white/90 text-sm">Description</p>
+            <input type="text" id="ui-modal-input" class="hidden glass-input bg-white/20 mt-2 text-center" placeholder="พิมพ์ที่นี่...">
+            <div class="flex gap-4 mt-2">
+                <button id="ui-modal-cancel" class="hidden flex-1 py-2 rounded-full bg-gray-500 hover:bg-gray-600 text-white font-bold">Cancel</button>
+                <button id="ui-modal-confirm" class="flex-1 py-2 rounded-full bg-blue-500 hover:bg-blue-600 text-white font-bold">OK</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Create Room Modal -->
+    <div id="modal-create-room" class="hidden-screen screen bg-black/60 backdrop-blur-sm justify-center items-center z-[60]">
+        <div class="glass-panel p-8 w-[90%] max-w-md flex flex-col gap-4">
+            <h2 class="text-2xl title-text mb-2 text-center">Create Room</h2>
+            <input type="text" id="new-room-name" placeholder="ชื่อห้อง" class="glass-input bg-white/20">
+            <input type="text" id="new-room-pass" placeholder="รหัสผ่าน (เว้นว่างได้)" class="glass-input bg-white/20">
+            <div class="flex gap-4 mt-4">
+                <button onclick="closeCreateRoomModal()" class="flex-1 py-3 rounded-full bg-gray-500 hover:bg-gray-600 text-white font-bold">Cancel</button>
+                <button onclick="submitCreateRoom()" class="flex-1 py-3 rounded-full bg-green-500 hover:bg-green-600 text-white font-bold">Create</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 1. หน้า Login -->
+    <div id="screen-login" class="screen justify-center items-center">
+        <h1 class="text-5xl md:text-6xl title-text mb-8 text-center px-4">Fish AND Friend</h1>
+        
+        <form onsubmit="handleEmailLogin(event)" class="glass-panel w-[90%] max-w-[360px] p-8 flex flex-col gap-4 relative">
+            <input type="email" id="login-email" placeholder="Email" class="glass-input" required>
+            <input type="password" id="login-pass" placeholder="Password" class="glass-input" required>
+            
+            <div class="flex gap-2 mt-2">
+                <button type="submit" class="btn-dark flex-1 py-2 text-lg">Login</button>
+                <button type="button" onclick="handleEmailRegister()" class="btn-dark flex-1 py-2 text-lg bg-blue-600 hover:bg-blue-700">Register</button>
+            </div>
+
+            <div class="text-center mt-2">
+                <button type="button" onclick="playAsGuest()" class="text-white/70 hover:text-white underline text-sm">เล่นแบบ Guest (ไม่เซฟข้อมูลถาวร)</button>
+            </div>
+
+            <div class="text-center text-white/50 text-sm mt-2 border-t border-white/10 pt-4">Or Login With</div>
+
+            <div class="flex justify-center gap-4 mt-2">
+                <div onclick="showSocialAlert('Google')" class="w-12 h-12 rounded-full bg-white flex items-center justify-center cursor-pointer hover:scale-110 transition shadow-lg text-red-500 text-xl"><i class="fa-brands fa-google"></i></div>
+                <div onclick="showSocialAlert('Facebook')" class="w-12 h-12 rounded-full bg-blue-600 flex items-center justify-center cursor-pointer hover:scale-110 transition shadow-lg text-white text-xl"><i class="fa-brands fa-facebook-f"></i></div>
+                <div onclick="showSocialAlert('Apple')" class="w-12 h-12 rounded-full bg-black flex items-center justify-center cursor-pointer hover:scale-110 transition shadow-lg text-white text-xl"><i class="fa-brands fa-apple"></i></div>
+            </div>
+        </form>
+    </div>
+
+    <!-- 2. หน้า Lobby -->
+    <div id="screen-lobby" class="screen hidden-screen p-6 pt-10">
+        <div class="flex justify-between items-center mb-6 px-4 w-full max-w-6xl mx-auto">
+            <h1 class="text-3xl title-text">Lobby</h1>
+            <div class="flex gap-4 items-center">
+                <button onclick="handleLogout()" class="bg-red-500/80 hover:bg-red-600 px-4 py-2 rounded-full text-white font-bold shadow-lg border border-white/30 backdrop-blur-sm transition">
+                    <i class="fa-solid fa-right-from-bracket mr-2"></i> ออกระบบ
+                </button>
+            </div>
+        </div>
+
+        <div class="glass-panel flex-1 w-full max-w-6xl mx-auto p-6 flex flex-col gap-4 relative overflow-hidden">
+            <div class="flex gap-4 flex-wrap">
+                <div class="relative flex-1 min-w-[200px]">
+                    <i class="fa-solid fa-search absolute left-4 top-1/2 transform -translate-y-1/2 text-white/50"></i>
+                    <input type="text" placeholder="ค้นหาห้อง..." class="glass-input pl-10 bg-white/10 border-none">
+                </div>
+                <button onclick="openCreateRoomModal()" class="bg-green-500/80 hover:bg-green-600 border border-white/20 px-6 py-2 rounded-full text-white transition font-bold shadow-lg">
+                    + สร้างห้อง
+                </button>
+            </div>
+
+            <div id="rooms-container" class="flex-1 overflow-y-auto pr-2 mt-4 flex flex-col gap-2">
+                <!-- ห้องจะโผล่ตรงนี้ผ่าน JS -->
+            </div>
+        </div>
+    </div>
+
+    <!-- 3. หน้าตู้ปลา -->
+    <div id="screen-aquarium" class="screen hidden-screen pointer-events-none p-6 pt-10">
+        <div class="flex flex-col md:flex-row justify-between items-start md:items-center w-full max-w-6xl mx-auto pointer-events-auto gap-4">
+            <div>
+                <h1 id="current-room-name" class="text-3xl title-text drop-shadow-lg">Room Name</h1>
+                <div class="text-white/90 font-mono text-sm mt-2 flex flex-wrap gap-2 items-center">
+                    <span class="bg-black/40 px-3 py-1 rounded-full backdrop-blur-md border border-white/20 shadow-lg">
+                        <i class="fa-regular fa-clock text-blue-300 mr-1"></i> <span id="clock-display">00:00:00</span>
+                    </span>
+                    <span class="bg-black/40 px-3 py-1 rounded-full backdrop-blur-md border border-white/20 shadow-lg">
+                        <i class="fa-regular fa-calendar text-orange-300 mr-1"></i> Day <span id="day-display">1</span>
+                    </span>
+                    <span class="bg-red-900/60 text-red-200 px-3 py-1 rounded-full backdrop-blur-md border border-red-500/50 shadow-lg font-bold">
+                        <i class="fa-solid fa-skull mr-1"></i> Boss In: <span id="boss-timer-display">--:--</span>
+                    </span>
+                </div>
+            </div>
+            <div class="flex gap-3 items-center">
+                <button onclick="openDrawModal()" class="bg-blue-500/90 hover:bg-blue-400 text-white px-5 py-2.5 rounded-full text-md font-bold shadow-xl border border-white/30 backdrop-blur-sm transition">
+                    <i class="fa-solid fa-paintbrush mr-2"></i> วาดตัวละคร
+                </button>
+                <button onclick="leaveRoom()" class="bg-red-500/80 hover:bg-red-400 text-white px-4 py-2.5 rounded-full font-bold shadow-xl border border-white/30 backdrop-blur-sm transition">
+                    <i class="fa-solid fa-door-open"></i> ออก
+                </button>
+            </div>
+        </div>
+    </div>
+
+    <!-- 4. หน้าวาดรูป -->
+    <div id="screen-draw" class="screen hidden-screen p-4 md:p-8 bg-black/60 backdrop-blur-md justify-center items-center pointer-events-auto z-[50]">
+        
+        <div class="w-full max-w-5xl h-[90vh] flex flex-col relative">
+            <div class="flex justify-between items-center mb-2 px-2">
+                <h1 class="text-2xl title-text">Create your friend</h1>
+                <button onclick="closeDrawModal()" class="text-white hover:text-red-400 transition text-4xl leading-none">&times;</button>
+            </div>
+
+            <div class="glass-panel flex-1 draw-container overflow-hidden bg-black/30">
+                <div class="canvas-area">
+                    <div class="absolute top-1/2 left-1/2 transform -translate-x-1/2 -translate-y-1/2 w-[70%] h-[50%] border-2 border-dashed border-white/20 rounded-[40%] pointer-events-none z-10"></div>
+                    <div class="absolute top-1/2 left-0 w-full h-[1px] bg-blue-400/30 pointer-events-none z-10"></div>
+                    
+                    <canvas id="draw-canvas"></canvas>
+                    
+                    <div class="bg-black/50 backdrop-blur-md p-4 flex flex-col gap-4 border-t border-white/10 z-20">
+                        <div class="flex items-center gap-6 text-white/80 px-2 justify-center">
+                            <button class="tool-btn text-xl text-blue-400 scale-125 transition" id="tool-brush" onclick="setTool('brush')"><i class="fa-solid fa-paintbrush"></i></button>
+                            <button class="tool-btn text-xl transition" id="tool-pencil" onclick="setTool('pencil')"><i class="fa-solid fa-pencil"></i></button>
+                            <input type="range" id="brush-size" min="2" max="40" value="8" class="w-32 accent-blue-400 h-2 bg-white/20 rounded-lg appearance-none">
+                            <button class="tool-btn text-xl transition" id="tool-eraser" onclick="setTool('eraser')"><i class="fa-solid fa-eraser"></i></button>
+                            <button class="hover:text-red-400 text-xl transition ml-4" onclick="clearCanvas()"><i class="fa-solid fa-trash-can"></i></button>
+                        </div>
+                        
+                        <div class="color-palette flex flex-wrap gap-2 justify-center items-center" id="color-palette">
+                            <!-- Custom Color Picker (แทนที่ปุ่ม Rainbow) -->
+                            <div class="color-btn relative flex items-center justify-center overflow-hidden border-2 border-white/50 hover:border-white shadow-lg mr-2" style="background: conic-gradient(red, yellow, lime, aqua, blue, magenta, red);" title="เลือกสีเอง">
+                                <i class="fa-solid fa-eye-dropper text-white text-xs z-10 pointer-events-none drop-shadow-md bg-black/40 p-1.5 rounded-full"></i>
+                                <input type="color" id="custom-color-input" class="absolute w-[300%] h-[300%] top-[-100%] left-[-100%] cursor-pointer opacity-0" value="#FF3B30">
+                            </div>
+                            <div class="w-[1px] h-6 bg-white/20 mx-1"></div>
+                            <!-- ปุ่มสีอื่นๆ สร้างผ่าน JS -->
+                        </div>
+                    </div>
+                </div>
+
+                <div class="flex flex-col gap-4 overflow-y-auto pr-2">
+                    <input type="text" id="creature-name" placeholder="ตั้งชื่อสัตว์น้ำของคุณ" class="glass-input bg-white/10 text-center border-none py-3 font-bold text-lg">
+                    
+                    <h3 class="text-sm text-white/80 font-bold mt-2">Diet (พฤติกรรม)</h3>
+                    <div class="option-grid">
+                        <button class="option-btn active" id="btn-omnivore" onclick="setDiet('Omnivore')"><i class="fa-solid fa-leaf text-green-400"></i> รักสงบ</button>
+                        <button class="option-btn" id="btn-carnivore" onclick="setDiet('Carnivore')"><i class="fa-solid fa-tooth text-red-400"></i> ดุร้าย</button>
+                    </div>
+
+                    <h3 class="text-sm text-white/80 font-bold mt-2">Type (ลักษณะการเคลื่อนที่)</h3>
+                    <div class="option-grid">
+                        <button class="option-btn active" id="btn-fish" onclick="setType('Fish')"><i class="fa-solid fa-fish text-blue-300"></i> ปลา</button>
+                        <button class="option-btn" id="btn-crab" onclick="setType('Crab')"><i class="fa-solid fa-spider text-orange-400"></i> ปู</button>
+                        <button class="option-btn" id="btn-octopus" onclick="setType('Octopus')"><i class="fa-brands fa-octopus-deploy text-purple-400"></i> หมึก</button>
+                    </div>
+
+                    <div class="flex-1"></div>
+                    <button onclick="spawnCreature()" class="btn-dark w-full py-4 text-xl tracking-wider shadow-xl bg-gradient-to-r from-blue-600 to-blue-800 border border-blue-400/50">Spawn</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- ================= Scripts ================= -->
+    <script>
+        // --- Custom Modal System ---
+        let modalCallback = null;
+        const showModal = (title, desc, type = 'alert', callback = null) => {
+            document.getElementById('ui-modal-title').innerText = title;
+            document.getElementById('ui-modal-desc').innerText = desc;
+            const inputEl = document.getElementById('ui-modal-input');
+            const cancelBtn = document.getElementById('ui-modal-cancel');
+            
+            if(type === 'prompt') {
+                inputEl.classList.remove('hidden'); inputEl.value = ''; cancelBtn.classList.remove('hidden');
+            } else {
+                inputEl.classList.add('hidden'); cancelBtn.classList.add('hidden');
+            }
+            modalCallback = callback;
+            document.getElementById('ui-modal').classList.remove('hidden-screen');
+        };
+        document.getElementById('ui-modal-cancel').onclick = () => document.getElementById('ui-modal').classList.add('hidden-screen');
+        document.getElementById('ui-modal-confirm').onclick = () => {
+            document.getElementById('ui-modal').classList.add('hidden-screen');
+            if(modalCallback) modalCallback(document.getElementById('ui-modal-input').value);
+        };
+
+        // --- System Core UI ---
+        function switchScreen(screenId) {
+            document.querySelectorAll('.screen').forEach(s => {
+                if(!s.id.includes('modal') && s.id !== 'ui-modal') s.classList.add('hidden-screen');
+            });
+            document.getElementById(screenId).classList.remove('hidden-screen');
+            document.getElementById('aquarium-world').style.display = (screenId === 'screen-aquarium' || screenId === 'screen-draw') ? 'block' : 'none';
+        }
+
+        window.openCreateRoomModal = () => document.getElementById('modal-create-room').classList.remove('hidden-screen');
+        window.closeCreateRoomModal = () => document.getElementById('modal-create-room').classList.add('hidden-screen');
+        function openDrawModal() { document.getElementById('screen-draw').classList.remove('hidden-screen'); setTimeout(resizeCanvas, 100); }
+        function closeDrawModal() { document.getElementById('screen-draw').classList.add('hidden-screen'); }
+
+        // --- นาฬิกา, วัน และ Boss Timer ---
+        let nextBossTime = null;
+        setInterval(() => {
+            const now = new Date();
+            document.getElementById('clock-display').innerText = now.toLocaleTimeString('th-TH');
+            
+            if(window.currentRoomCreatedAt) {
+                const diffMs = Date.now() - window.currentRoomCreatedAt;
+                const days = Math.floor(diffMs / (1000 * 60 * 60 * 24)) + 1; // 1 วันจริง = 1 วันเกม (หรือเปลี่ยนได้ตามต้องการ)
+                document.getElementById('day-display').innerText = days;
+            }
+
+            // คำนวณ Boss ถัดไป (ทุกๆ ต้นชั่วโมง 00:00)
+            const minutesLeft = 59 - now.getMinutes();
+            const secondsLeft = 59 - now.getSeconds();
+            document.getElementById('boss-timer-display').innerText = `${minutesLeft.toString().padStart(2, '0')}:${secondsLeft.toString().padStart(2, '0')}`;
+
+            // Trigger Boss Spawn (หน่วงไว้ 1 วิเพื่อให้ทำรอบเดียว)
+            if (now.getMinutes() === 0 && now.getSeconds() === 0 && window.currentRoomId) {
+                spawnBoss();
+            }
+        }, 1000);
+
+        // ฟังก์ชันสร้างบอสออโต้เมื่อครบ 1 ชั่วโมง
+        function spawnBoss() {
+            // เช็คก่อนว่าบอสมีอยู่แล้วหรือยังในห้อง
+            const bossExists = window.creatures.some(c => c.isBoss);
+            if(bossExists) return;
+
+            // Generate รูปภาพบอสแบบดุๆ
+            const bc = document.createElement('canvas');
+            bc.width = 300; bc.height = 200;
+            const bctx = bc.getContext('2d');
+            bctx.fillStyle = '#8B0000'; // เลือดหมู
+            bctx.beginPath(); bctx.ellipse(150, 100, 120, 70, 0, 0, Math.PI * 2); bctx.fill();
+            bctx.beginPath(); bctx.moveTo(30, 100); bctx.lineTo(0, 30); bctx.lineTo(0, 170); bctx.fill(); // หาง
+            bctx.fillStyle = '#FFD700'; bctx.beginPath(); bctx.arc(220, 70, 15, 0, Math.PI * 2); bctx.fill(); // ตา
+            bctx.fillStyle = 'white'; bctx.beginPath(); bctx.moveTo(260, 120); bctx.lineTo(230, 120); bctx.lineTo(245, 140); bctx.fill(); // เขี้ยว
+
+            const bossStats = { hp: 5000, speed: 2.5, attack: 80 }; // เลือดเยอะมาก
+            
+            if(window.spawnCreatureToDB) {
+                window.spawnCreatureToDB(bossStats, bc.toDataURL('image/png'), 'Fish', 'Carnivore', 'MEGALODON BOSS', true);
+            }
+            showModal("⚠️ BOSS ALERT!", "Megalodon บุกตู้ปลา! รีบช่วยกันคลิกเพื่อตีบอส!");
+        }
+
+        // --- ระบบกระดานวาดรูป ---
+        const canvas = document.getElementById('draw-canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+        let isDrawing = false, currentTool = 'brush', brushColor = '#FF3B30', brushSize = 8, lastPos = {x: 0, y: 0};
+
+        // Custom Color Picker Setup
+        document.getElementById('custom-color-input').addEventListener('input', (e) => {
+            document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('active'));
+            e.target.parentElement.classList.add('active');
+            brushColor = e.target.value;
+            if(currentTool === 'eraser') setTool('brush');
+        });
+
+        // สีมาตรฐาน
+        const colors = ['#FF3B30', '#FF9500', '#FFCC00', '#4CD964', '#5AC8FA', '#007AFF', '#5856D6', '#FF2D55', '#FFFFFF', '#000000'];
+        const paletteContainer = document.getElementById('color-palette');
+        colors.forEach((color, index) => {
+            const btn = document.createElement('div');
+            btn.className = `color-btn ${index === 0 ? 'active' : ''}`;
+            btn.style.backgroundColor = color;
+            btn.onclick = () => {
+                document.querySelectorAll('.color-btn').forEach(b => b.classList.remove('active'));
+                btn.classList.add('active');
+                brushColor = color;
+                if(currentTool === 'eraser') setTool('brush');
+            };
+            paletteContainer.appendChild(btn);
+        });
+
+        function setTool(tool) { 
+            currentTool = tool; 
+            document.querySelectorAll('.tool-btn').forEach(btn => btn.classList.remove('text-blue-400', 'scale-125'));
+            document.getElementById(`tool-${tool}`).classList.add('text-blue-400', 'scale-125');
+        }
+        document.getElementById('brush-size').oninput = (e) => { brushSize = e.target.value; };
+
+        function resizeCanvas() {
+            const rect = canvas.parentElement.getBoundingClientRect();
+            if (rect.width === 0) return;
+            const temp = document.createElement('canvas'); temp.width = canvas.width; temp.height = canvas.height;
+            if(canvas.width > 0) temp.getContext('2d').drawImage(canvas, 0, 0);
+            canvas.width = rect.width; canvas.height = rect.height - document.querySelector('.bg-black\\/50').offsetHeight; 
+            if(temp.width > 0) ctx.drawImage(temp, 0, 0);
+        }
+        window.addEventListener('resize', resizeCanvas);
+
+        function getPos(e) {
+            const rect = canvas.getBoundingClientRect();
+            const clientX = e.touches ? e.touches[0].clientX : e.clientX;
+            const clientY = e.touches ? e.touches[0].clientY : e.clientY;
+            return { x: (clientX - rect.left) * (canvas.width / rect.width), y: (clientY - rect.top) * (canvas.height / rect.height) };
+        }
+
+        let hue = 0;
+        function draw(e) {
+            if (!isDrawing) return;
+            if (e.cancelable) e.preventDefault();
+            const pos = getPos(e);
+            ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+
+            if (currentTool === 'eraser') {
+                ctx.globalCompositeOperation = 'destination-out';
+                ctx.lineWidth = brushSize * 2;
+                ctx.beginPath(); ctx.moveTo(lastPos.x, lastPos.y); ctx.lineTo(pos.x, pos.y); ctx.stroke();
+            } else {
+                ctx.globalCompositeOperation = 'source-over';
+                ctx.globalAlpha = currentTool === 'pencil' ? 0.6 : 1;
+                ctx.lineWidth = currentTool === 'pencil' ? brushSize * 0.4 : brushSize;
+                ctx.strokeStyle = brushColor;
+                
+                ctx.beginPath(); ctx.moveTo(lastPos.x, lastPos.y); ctx.lineTo(pos.x, pos.y); ctx.stroke();
+                
+                if (currentTool === 'pencil') {
+                    ctx.beginPath();
+                    ctx.moveTo(lastPos.x + (Math.random()*2 - 1), lastPos.y + (Math.random()*2 - 1));
+                    ctx.lineTo(pos.x + (Math.random()*2 - 1), pos.y + (Math.random()*2 - 1));
+                    ctx.stroke();
+                }
+            }
+            lastPos = pos;
+        }
+
+        canvas.addEventListener('mousedown', (e) => { isDrawing = true; lastPos = getPos(e); draw(e); });
+        canvas.addEventListener('mouseup', () => isDrawing = false);
+        canvas.addEventListener('mousemove', draw);
+        canvas.addEventListener('mouseleave', () => isDrawing = false);
+        canvas.addEventListener('touchstart', (e) => { isDrawing = true; lastPos = getPos(e); draw(e); }, {passive: false});
+        canvas.addEventListener('touchend', () => isDrawing = false);
+        canvas.addEventListener('touchmove', draw, {passive: false});
+
+        function clearCanvas() { ctx.clearRect(0, 0, canvas.width, canvas.height); }
+
+        // --- ระบบตั้งค่าและ AI วิเคราะห์ภาพ (ระบบดั้งเดิม 100%) ---
+        let configDiet = 'Omnivore', configType = 'Fish'; 
+        function setDiet(diet) { configDiet = diet; document.querySelectorAll('.option-grid:first-of-type .option-btn').forEach(b=>b.classList.remove('active')); document.getElementById(`btn-${diet.toLowerCase()}`).classList.add('active'); }
+        function setType(type) { configType = type; document.querySelectorAll('.option-grid:last-of-type .option-btn').forEach(b=>b.classList.remove('active')); document.getElementById(`btn-${type.toLowerCase()}`).classList.add('active'); }
+
+        function analyzeDrawing(canvasObj, ctxObj) {
+            let w = canvasObj.width, h = canvasObj.height, data = ctxObj.getImageData(0, 0, w, h).data;
+            let pixelCount = 0, redDarkCount = 0, bounds = {top: h, left: w, right: 0, bottom: 0};
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    let idx = (y * w + x) * 4, r = data[idx], g = data[idx+1], b = data[idx+2], a = data[idx+3];
+                    if (a > 20) {
+                        pixelCount++;
+                        if (y < bounds.top) bounds.top = y; if (y > bounds.bottom) bounds.bottom = y;
+                        if (x < bounds.left) bounds.left = x; if (x > bounds.right) bounds.right = x;
+                        if ((r > 150 && g < 100 && b < 100) || (r < 50 && g < 50 && b < 50)) redDarkCount++;
+                    }
+                }
+            }
+            if (pixelCount === 0) return { hp: 100, speed: 2.0, attack: 20 };
+            let boxW = Math.max(1, bounds.right - bounds.left), boxH = Math.max(1, bounds.bottom - bounds.top);
+            let aspectRatio = boxW / boxH, density = pixelCount / (boxW * boxH);
+
+            let hp = Math.floor(Math.max(50, Math.min(400, (pixelCount / 100) + 50)));
+            let speed = Math.max(1.0, Math.min(4.5, aspectRatio * 1.8));
+            let attack = Math.floor(Math.max(10, Math.min(100, (redDarkCount/pixelCount)*40 + (1-density)*50 + 15)));
+            return { hp, speed, attack };
+        }
+
+        function getCroppedCanvasUrl() {
+            let w = canvas.width, h = canvas.height, data = ctx.getImageData(0, 0, w, h).data;
+            let bounds = {top: h, left: w, right: 0, bottom: 0}, empty = true;
+            for (let y = 0; y < h; y++) {
+                for (let x = 0; x < w; x++) {
+                    if (data[(y * w + x) * 4 + 3] > 0) {
+                        empty = false;
+                        if (y < bounds.top) bounds.top = y; if (y > bounds.bottom) bounds.bottom = y;
+                        if (x < bounds.left) bounds.left = x; if (x > bounds.right) bounds.right = x;
+                    }
+                }
+            }
+            if(empty) return null;
+            let pad = 10, tempCanvas = document.createElement('canvas');
+            tempCanvas.width = (bounds.right - bounds.left) + pad*2; tempCanvas.height = (bounds.bottom - bounds.top) + pad*2;
+            tempCanvas.getContext('2d').drawImage(canvas, bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top, pad, pad, bounds.right - bounds.left, bounds.bottom - bounds.top);
+            return tempCanvas.toDataURL('image/png');
+        }
+
+        function spawnCreature() {
+            const stats = analyzeDrawing(canvas, ctx);
+            const imgData = getCroppedCanvasUrl();
+            if(!imgData) return showModal("Wait!", "กรุณาวาดสัตว์น้ำก่อนปล่อยลงน้ำ!");
+            
+            const name = document.getElementById('creature-name').value || 'My Pet';
+            if(window.spawnCreatureToDB) {
+                window.spawnCreatureToDB(stats, imgData, configType, configDiet, name, false);
+            }
+            closeDrawModal();
+            clearCanvas();
+        }
+
+        // --- Aquarium Engine & Physics ---
+        window.creatures = [];
+        const aquarium = document.getElementById('aquarium-world');
+
+        class Creature {
+            constructor(imageSrc, type, diet, name, stats, dbId, isBoss = false) {
+                this.dbId = dbId; this.type = type; this.diet = diet; this.name = name; this.isBoss = isBoss;
+                this.hp = stats.hp; this.maxHp = stats.hp;
+                this.baseSpeed = parseFloat(stats.speed); this.attackDmg = stats.attack;
+                this.state = 'alive'; this.target = null; this.cooldown = 0;
+                this.animOffset = Math.random() * 10000;
+
+                this.wrapper = document.createElement('div');
+                this.wrapper.className = `creature pointer-events-auto ${this.isBoss ? 'boss-wrapper' : ''}`; 
+                
+                // Player Click to Attack Boss!
+                this.wrapper.addEventListener('mousedown', () => this.playerClickAttack());
+                this.wrapper.addEventListener('touchstart', (e) => { e.preventDefault(); this.playerClickAttack(); }, {passive: false});
+
+                this.hpBarContainer = document.createElement('div');
+                this.hpBarContainer.style.cssText = `position: absolute; top: -25px; width: ${isBoss ? '150px' : '60px'}; height: 8px; background: rgba(0,0,0,0.6); border-radius: 4px; display: none; border: 1px solid rgba(255,255,255,0.3); overflow: hidden;`;
+                this.hpBar = document.createElement('div');
+                this.hpBar.style.cssText = `width: 100%; height: 100%; background: #4CD964; transition: width 0.3s;`;
+                this.hpBarContainer.appendChild(this.hpBar);
+                this.wrapper.appendChild(this.hpBarContainer);
+
+                this.nameTag = document.createElement('div');
+                this.nameTag.innerHTML = `<div>${name}</div><div style="font-size: 10px; color: #FFD700; margin-top: 2px;">⚔️${this.attackDmg} | 💨${this.baseSpeed.toFixed(1)} | ❤️${this.maxHp}</div>`;
+                this.nameTag.style.cssText = `position: absolute; bottom: -38px; white-space: nowrap; font-size: 12px; color: white; background: rgba(0,0,0,0.6); padding: 4px 8px; border-radius: 8px; text-align: center;`;
+                if(isBoss) this.nameTag.style.color = '#FF4444';
+                this.wrapper.appendChild(this.nameTag);
+
+                this.img = document.createElement('img');
+                this.img.src = imageSrc;
+                this.img.className = `creature-body ${isBoss ? 'boss-glow' : ''}`;
+                this.wrapper.appendChild(this.img);
+                aquarium.appendChild(this.wrapper);
+
+                this.size = type === 'Crab' ? 80 : (type === 'Octopus' ? 120 : 100);
+                this.size *= Math.max(0.7, Math.min(1.5, this.maxHp / 120));
+                if(isBoss) this.size = 250;
+
+                this.wrapper.style.width = `${this.size}px`; this.wrapper.style.height = `${this.size}px`;
+                this.wrapper.style.marginLeft = `-${this.size/2}px`; this.wrapper.style.marginTop = `-${this.size/2}px`;
+
+                this.x = Math.random() * window.innerWidth;
+                this.y = type === 'Crab' ? window.innerHeight - 40 : Math.random() * (window.innerHeight - 200) + 100;
+                this.tx = this.x; this.ty = this.y; 
+                this.rotation = 0; this.facing = 1; 
+                this.speed = this.diet === 'Carnivore' ? this.baseSpeed * 1.3 : this.baseSpeed;
+                if(isBoss) this.speed = this.baseSpeed; // บอสเคลื่อนที่ช้าแต่น่ากลัว
+
+                this.pickTarget();
+                window.creatures.push(this);
+            }
+
+            destroy() {
+                if(this.wrapper && this.wrapper.parentNode) this.wrapper.parentNode.removeChild(this.wrapper);
+            }
+
+            // ระบบผู้เล่นคลิกเพื่อสู้ (ทำดาเมจใส่บอส)
+            playerClickAttack() {
+                if(this.state === 'dead' || !this.isBoss) return;
+                
+                // เอฟเฟกต์ตอนกด
+                this.img.style.transform = `scale(0.9)`;
+                setTimeout(() => { if(this.img) this.img.style.transform = ''; }, 100);
+
+                // ดาเมจจากการคลิกของผู้เล่น (คงที่ หรือตามจำนวนปลาในห้อง)
+                const playerDamage = 50 + (window.creatures.length * 5); 
+                
+                this.takeDamage(playerDamage);
+                
+                // เด้งตัวเลขดาเมจ
+                const dmgText = document.createElement('div');
+                dmgText.innerText = `-${playerDamage}`;
+                dmgText.style.cssText = `position:absolute; left:${this.x + (Math.random()*100-50)}px; top:${this.y - 100}px; color:#FF3B30; font-weight:bold; font-size:24px; text-shadow: 2px 2px 0 #000; pointer-events:none; z-index:100; transition: all 1s ease-out;`;
+                aquarium.appendChild(dmgText);
+                setTimeout(() => { dmgText.style.top = `${this.y - 150}px`; dmgText.style.opacity = '0'; }, 50);
+                setTimeout(() => dmgText.remove(), 1000);
+            }
+
+            pickTarget() {
+                if (this.state === 'dead') return;
+                
+                if (this.type === 'Crab') {
+                    this.tx = Math.max(50, Math.min(window.innerWidth - 50, this.x + (Math.random() * 400 - 200)));
+                    this.ty = window.innerHeight - 40;
+                    return;
+                }
+
+                if (this.diet === 'Carnivore' && this.cooldown <= 0) {
+                    let closest = null, minDist = this.isBoss ? 800 : 400;
+                    window.creatures.forEach(c => {
+                        if (c.dbId !== this.dbId && c.state !== 'dead' && c.type !== 'Crab') {
+                            // ถ้าเราเป็นปลาธรรมดา ห้ามตีบอสคนเดียว (ตีไม่เข้า) ยกเว้นบอสมาตีเรา
+                            let d = Math.hypot(c.x - this.x, c.y - this.y);
+                            if (d < minDist) { minDist = d; closest = c; }
+                        }
+                    });
+                    if (closest) {
+                        this.target = closest; this.state = 'hunting';
+                        this.tx = closest.x; this.ty = closest.y;
+                        return;
+                    }
+                }
+
+                this.state = 'alive'; this.target = null;
+                this.tx = Math.max(100, Math.min(window.innerWidth - 100, this.x + (Math.random() * 500 - 250)));
+                this.ty = Math.max(100, Math.min(window.innerHeight - 150, this.y + (Math.random() * 400 - 200)));
+            }
+
+            update() {
+                if (this.state === 'dead') return;
+                if (this.cooldown > 0) this.cooldown--;
+                
+                const time = Date.now() + this.animOffset;
+                let drawX = this.x; let drawY = this.y;
+                let drawScaleX = this.facing; let drawScaleY = 1;
+                let drawRot = this.rotation;
+
+                // Physics logic
+                if (this.type === 'Octopus') {
+                    const cycle = time % 3000;
+                    if (cycle < 600) { 
+                        this.ty = Math.max(100, this.y - 120);
+                        drawScaleY = 1.3; drawScaleX = this.facing * 0.8;
+                        this.speed = this.baseSpeed * 2.5;
+                    } else { 
+                        this.ty = Math.min(window.innerHeight - 100, this.y + 30);
+                        drawScaleY = 0.9; drawScaleX = this.facing * 1.1;
+                        this.speed = this.baseSpeed * 0.4;
+                    }
+                } else if (this.type === 'Crab') {
+                    this.ty = window.innerHeight - 40;
+                    drawRot = Math.sin(time / 150) * 10;
+                }
+
+                if (this.state === 'hunting' && this.target) {
+                    if (this.target.state === 'dead') this.pickTarget();
+                    else { this.tx = this.target.x; this.ty = this.target.y; }
+                }
+
+                let dx = this.tx - this.x, dy = this.ty - this.y;
+                let dist = Math.hypot(dx, dy);
+
+                if (dist > 5) {
+                    this.x += (dx / dist) * this.speed;
+                    this.y += (dy / dist) * this.speed;
+                    
+                    if (this.type === 'Fish') {
+                        drawRot = Math.atan2(dy, dx) * (180 / Math.PI);
+                        if (dx < 0) { this.facing = -1; drawRot += 180; } else { this.facing = 1; }
+                        
+                        const wobbleSpeed = this.speed * 0.003;
+                        const wobbleAmount = this.isBoss ? 5 : 15; // บอสเลื้อยน้อยกว่าเพื่อความน่าเกรงขาม
+                        const wobbleY = Math.sin(time * wobbleSpeed) * wobbleAmount;
+                        
+                        drawY += Math.cos(drawRot * Math.PI / 180) * wobbleY;
+                        drawX += Math.sin(drawRot * Math.PI / 180) * wobbleY * -1;
+                        drawScaleY = 1 + Math.sin(time * wobbleSpeed * 2) * (this.isBoss ? 0.05 : 0.1);
+                    } else if (this.type !== 'Fish') {
+                        this.facing = dx < 0 ? -1 : 1;
+                    }
+                } else {
+                    if (this.state === 'hunting' && this.target) this.attack(this.target);
+                    else if(Math.random() < 0.02) this.pickTarget();
+                }
+
+                this.wrapper.style.transform = `translate(${drawX}px, ${drawY}px) rotate(${drawRot}deg) scale(${drawScaleX}, ${drawScaleY})`;
+            }
+
+            attack(target) {
+                if (this.cooldown > 0 || target.state === 'dead') return;
+                this.img.style.transform = `translateX(${40 * this.facing}px) scale(1.2)`;
+                setTimeout(() => { if(this.img) this.img.style.transform = ''; }, 150);
+                
+                target.takeDamage(this.attackDmg, this);
+                this.cooldown = this.isBoss ? 60 : 120; // บอสโจมตีรัวกว่า
+                this.pickTarget();
+            }
+
+            updateHpUI() {
+                this.hpBarContainer.style.display = 'block';
+                let hpPercent = (this.hp / this.maxHp) * 100;
+                this.hpBar.style.width = `${Math.max(0, hpPercent)}%`;
+                if(hpPercent < 30) this.hpBar.style.backgroundColor = '#FF3B30';
+                else if(hpPercent < 60) this.hpBar.style.backgroundColor = '#FFD700';
+            }
+
+            takeDamage(amount, attacker = null) {
+                if (this.state === 'dead') return;
+                this.hp -= amount;
+                this.updateHpUI();
+                
+                this.img.classList.remove('hurt-flash');
+                void this.img.offsetWidth; 
+                this.img.classList.add('hurt-flash');
+
+                // ซิงค์เลือดบอสเข้าฐานข้อมูล (ลดเลือดแบบ Real-time)
+                if (this.isBoss && window.updateCreatureHpDB) {
+                    window.updateCreatureHpDB(this.dbId, this.hp);
+                }
+
+                if (attacker && !this.isBoss) {
+                    this.state = 'alive';
+                    this.tx = this.x + (this.x - attacker.x) * 2;
+                    this.ty = this.y + (this.y - attacker.y) * 2;
+                }
+
+                if (this.hp <= 0) this.die();
+            }
+
+            die() {
+                if(this.state === 'dead') return;
+                this.state = 'dead';
+                this.wrapper.classList.add('dead-state');
+                this.hpBarContainer.style.display = 'none';
+                this.nameTag.innerText += " ☠️";
+                this.wrapper.style.transform = `translate(${this.x}px, ${this.isBoss ? -300 : 50}px) rotate(180deg) scaleX(${this.facing})`;
+                
+                if (this.isBoss) {
+                    showModal("🎉 VICTORY!", "คุณและเพื่อนๆ ช่วยกันปราบ Megalodon สำเร็จแล้ว!");
+                }
+
+                setTimeout(() => {
+                    if(window.deleteCreatureFromDB) window.deleteCreatureFromDB(this.dbId);
+                }, 4000);
+            }
+        }
+
+        // ระบบฟองอากาศพื้นหลัง
+        function createBubble() {
+            const bubble = document.createElement('div');
+            bubble.classList.add('bubble');
+            const size = Math.random() * 15 + 5;
+            bubble.style.width = `${size}px`; bubble.style.height = `${size}px`;
+            bubble.style.left = `${Math.random() * 100}%`;
+            bubble.style.animationDuration = `${Math.random() * 8 + 6}s`;
+            document.getElementById('bubbles').appendChild(bubble);
+            setTimeout(() => bubble.remove(), 14000);
+        }
+        setInterval(createBubble, 500);
+
+        // Game Loop 60fps
+        window.onload = function() {
+            function gameLoop() {
+                window.creatures.forEach(c => c.update());
+                requestAnimationFrame(gameLoop);
+            }
+            gameLoop();
+        };
+
+    </script>
+</body>
+</html>
